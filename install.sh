@@ -1,10 +1,41 @@
 #!/usr/bin/env bash
+# echobridge-addon-install-contract: 2
 # EchoBridge IR Bridge インストーラ（冪等・再実行安全）。
 # data/準備・systemd unitを実パスに置換して配置・sudoers配置・enable/startまで行う。
 # 構成はMatter版 install.sh の踏襲（npm ci の工程は不要＝標準ライブラリのみで動くため落とした）。
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
+# ■ 契約2（2026-12-09・2行目の宣言と対。本体の新しい導入ヘルパーはこの行が無い install.sh を拒む。
+#   matter-bridge の install.sh〔e92176f〕と同じ取り決め）
+# 本体の新しい導入ヘルパーは、root 専有の作業場所（/var/tmp の 0700）から install.sh を実行し、
+# root の作業が全部終わってから最終の置き場所へ移して本体ユーザーに渡し、そのあとで起動する。
+#   ECHOBRIDGE_ADDON_DIR         最終の置き場所（unit に書くパス・data/status.json の基準）。
+#                                既定は $REPO_DIR＝旧ヘルパー（最終の置き場所で直接実行）と同じ動き。
+#   ECHOBRIDGE_ADDON_DEFER_START 1 なら unit・sudoers・daemon-reload・enable までで止め、起動しない
+#                                （起動はヘルパーが移してから行う）。既定 0＝今までどおり起動して確かめる。
+# data/ は実行した場所（$REPO_DIR）に作る＝木と一緒に最終の置き場所へ移る。
+# ★値の検査は、何かを変える前（下の mktemp より前）に行う。
+ADDON_DIR="${ECHOBRIDGE_ADDON_DIR:-$REPO_DIR}"
+DEFER_START="${ECHOBRIDGE_ADDON_DEFER_START:-0}"
+case "$ADDON_DIR" in
+    /*) ;;
+    *) echo "!! ECHOBRIDGE_ADDON_DIR は絶対パスで渡すこと: $ADDON_DIR" >&2; exit 2 ;;
+esac
+# unit へは sed で埋める（区切りは |）。sed の置換文字列で意味を持つ & と \、区切りの |、改行は受け付けない。
+if [[ "$ADDON_DIR" == *[\|\&\\]* || "$ADDON_DIR" == *$'\n'* ]]; then
+    echo "!! ECHOBRIDGE_ADDON_DIR に使えない文字（| & \\ 改行）が入っている: $ADDON_DIR" >&2
+    exit 2
+fi
+case "$DEFER_START" in
+    0|1) ;;
+    *) echo "!! ECHOBRIDGE_ADDON_DEFER_START は 0 か 1: $DEFER_START" >&2; exit 2 ;;
+esac
+# 別の場所から実行して、ここで起動まですると、unit は最終の置き場所を指すのに中身はまだ無い。
+if [ "$ADDON_DIR" != "$REPO_DIR" ] && [ "$DEFER_START" != "1" ]; then
+    echo "!! ECHOBRIDGE_ADDON_DIR（$ADDON_DIR）が実行した場所（$REPO_DIR）と違うときは、ECHOBRIDGE_ADDON_DEFER_START=1 で呼ぶこと（移す前に起動しない）。" >&2
+    exit 2
+fi
 USER_NAME="$(id -un)"
 # アドオンid。**ディレクトリ名（~/addons/<id>）・unit名の茎・status.json の service キーの
 # 3者がこの文字列で完全一致していなければならない。** 本体は
@@ -33,10 +64,79 @@ SUDOERS_TMP="$(mktemp "${TMPDIR:-/tmp}/echobridge-addon-$ADDON_ID.XXXXXX")"
 trap 'rm -f "$UNIT_TMP" "$SUDOERS_TMP"' EXIT
 SYSTEMCTL="$(command -v systemctl)"
 PYTHON_BIN="$(command -v python3 || true)"
-STATUS_JSON="$REPO_DIR/data/status.json"
+STATUS_JSON="$ADDON_DIR/data/status.json"
 # 起動確認のタイムアウト（秒）。Matter版と同じ90秒（実測は1秒未満だが、値を揃えて驚きを減らす）。
 # 環境変数で上書き可（検証用）。
 STARTUP_TIMEOUT="${IR_BRIDGE_STARTUP_TIMEOUT:-90}"
+
+# ~/addon-data/ir-bridge/（settings.json・learned.json の置き場所。アンインストールしても残る）を用意する。
+# API_CONTRACT.md §6-1: 作成と所有者は install.sh の責務（本体は作らない）。
+#   親 ~/addon-data/ は他のアドオンと共有する。**無いときだけ**作ってユーザへ渡し、在れば触らない。
+#   子 ~/addon-data/ir-bridge/ もユーザ所有。**中身には触れない**（学習したIRコードが入っている・
+#   再インストールで引き継ぐ）。
+# ★~/addon-data は本体ユーザーが書ける場所なので、root のまま mkdir・chown を撃つと、本体ユーザーが
+#   置いたシンボリックリンクを辿って任意のパスを本体ユーザーの持ち物にされうる（2026-12-09）。そこで
+#   (1) 親・子がリンクなら何もせずに止め、(2) 作るのは本体ユーザーの権限で行う（as_user。辿っても
+#   本体ユーザーが元々変えられる物しか変わらない）。(3) root でしかできないのは「所有者が本体ユーザーで
+#   ない子を本体ユーザーへ直す」だけで、それは fix_child_owner がリンクを辿らない形で行う。
+# 0.3.1 からの据え置き（matter と違う所）: 既に在る子の mode と group は変えない
+#   （0.3.1 は所有者だけを chown していた。group をそろえるのは R-8 の ir 側で、この便ではやらない）。
+as_user() {
+    local user="$1"
+    shift
+    if [ "$(id -u)" -eq 0 ]; then
+        runuser -u "$user" -- "$@"
+    else
+        "$@" # root でない＝本体ユーザーが自分で実行している（runuser は root 専用）
+    fi
+}
+
+# 所有者が本体ユーザーでない子を、root で本体ユーザーへ直す。★リンクを辿らない:
+#   親へ cd -P で入り、入った先が本当に <ホーム>/addon-data であることを確かめてから、子をその場からの
+#   相対名で chown -h する。cd したあとで親をリンクへすり替えられても、cwd は元の親のまま。
+#   子がリンクへすり替えられても、chown -h はリンクそのものしか変えない。中身へは降りない（-R を付けない）。
+fix_child_owner() {
+    local user="$1" home="$2" home_phys
+    home_phys="$(cd -P -- "$home" && pwd)"
+    (
+        cd -P -- "$home_phys/addon-data"
+        if [ "$(pwd)" != "$home_phys/addon-data" ] || [ -L "$ADDON_ID" ] || [ ! -d "$ADDON_ID" ]; then
+            echo "!! $home_phys/addon-data/$ADDON_ID が途中でリンク等に差し替えられた。所有者は直さずに止める。" >&2
+            exit 1
+        fi
+        chown -h "$user" -- "$ADDON_ID"
+    )
+}
+
+prepare_addon_data() {
+    local user="$1" home="$2"
+    local root="$home/addon-data"
+    local dir="$root/$ADDON_ID"
+    local p owner
+    for p in "$root" "$dir"; do
+        if [ -L "$p" ]; then
+            echo "!! シンボリックリンクになっているので、何も変えずに止める: $p" >&2
+            echo "!! リンクを取り除いて本体ユーザー（$user）のディレクトリにしてから、もう一度 install.sh を実行すること。" >&2
+            return 1
+        fi
+    done
+    if [ ! -d "$root" ]; then
+        as_user "$user" mkdir -p "$root"
+        echo "==> 作成: $root（所有者 $user）"
+    fi
+    if [ ! -d "$dir" ]; then
+        as_user "$user" mkdir "$dir"
+        echo "==> 作成: $dir"
+    else
+        owner="$(stat -c %U "$dir" 2>/dev/null || echo "")"
+        if [ "$owner" != "$user" ]; then
+            fix_child_owner "$user" "$home"
+            # set -e なので、ここまで来れば chown は成功している（§24: 起きた事だけを書く）。
+            echo "==> 所有者を ${owner:-不明} から $user に直した: $dir（中身は変えていない）"
+        fi
+    fi
+    echo "==> 設定の置き場所: $dir（アンインストールしても残る）"
+}
 
 # 起動確認: data/status.json が「確認開始時刻より後に」書き直されるのを待つ。
 # systemctl is-active 等の起動直後判定では、起動後に遅れてクラッシュする故障が確認をすり抜ける
@@ -62,11 +162,11 @@ wait_for_started() {
     echo "!! ログを確認すること:" >&2
     echo "!!     journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
     echo "!!     systemctl status $SERVICE_NAME" >&2
-    echo "!!     $REPO_DIR/data/error_addon.log" >&2
+    echo "!!     $ADDON_DIR/data/error_addon.log" >&2
     return 1
 }
 
-echo "==> REPO=$REPO_DIR USER=$USER_NAME PYTHON=$PYTHON_BIN"
+echo "==> REPO=$REPO_DIR ADDON_DIR=$ADDON_DIR DEFER_START=$DEFER_START USER=$USER_NAME PYTHON=$PYTHON_BIN"
 
 # sudo で実行された場合、$USER_NAME は root になる（unitのUser=とsudoers対象がrootになり不正）。
 # 実ユーザ(SUDO_USER)へ倒す＝「sudo ./install.sh」で正しい所有者が入る。
@@ -92,6 +192,11 @@ if ! "$PYTHON_BIN" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) els
     echo "!! Raspberry Pi OS なら Bookworm 以降（Bullseye の 3.9 では動かない）。" >&2
     exit 1
 fi
+# root で走るときは、本体ユーザーの領域を本体ユーザーとして触る（as_user）ので runuser が要る。
+if [ "$(id -u)" -eq 0 ] && ! command -v runuser >/dev/null; then
+    echo "!! runuser が見つからない（util-linux）。本体ユーザーの領域を root のまま触らないために要る。" >&2
+    exit 1
+fi
 
 # 2. data/（status.json・error_addon.log・将来のIRコードDBの置き場。gitignore済み）
 mkdir -p "$REPO_DIR/data"
@@ -105,32 +210,24 @@ chown "$USER_NAME" "$REPO_DIR/data/error_addon.log"
 chmod 600 "$REPO_DIR/data/error_addon.log"
 
 # 2b. ~/addon-data/ir-bridge/（settings.json・learned.json の置き場所。アンインストールしても残る）
-#     API_CONTRACT.md §6-1: 作成と所有者は install.sh の責務（本体は作らない）。本体のヘルパーは
-#     本スクリプトを root で呼ぶので、所有者をサービス実行ユーザへ揃える（data/ と同じ形）。
+#     やり方は上の prepare_addon_data。
 #     ホームは $HOME ではなくパスワードDBから取る（sudo／ヘルパー経由では $HOME が root のことがある）。
-#     2回目以降の実行では mkdir -p が何もせず、chown も同じ値を書くだけ＝中身には触れない。
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
 if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
     echo "!! $USER_NAME のホームディレクトリが分からない（getent passwd）。" >&2
     exit 1
 fi
-ADDON_DATA_ROOT="$USER_HOME/addon-data"
-CONFIG_DIR="$ADDON_DATA_ROOT/$ADDON_ID"
-# 親の ~/addon-data/ は他のアドオンと共有する。**無いときだけ**作ってユーザへ渡す
-# （root 所有のまま残すと、アドオンが起動時に自分の id を作り直せない）。在れば所有者に触れない。
-if [ ! -d "$ADDON_DATA_ROOT" ]; then
-    mkdir -p "$ADDON_DATA_ROOT"
-    chown "$USER_NAME" "$ADDON_DATA_ROOT"
-fi
-mkdir -p "$CONFIG_DIR"
-chown "$USER_NAME" "$CONFIG_DIR"
-echo "==> 設定の置き場所: $CONFIG_DIR（アンインストールしても残る）"
+CONFIG_DIR="$USER_HOME/addon-data/$ADDON_ID"
+prepare_addon_data "$USER_NAME" "$USER_HOME"
 
 # 3. unitテンプレートのプレースホルダを実パスに置換 → 配置
 # ★出力は**行ってから**出す（CLAUDE.md §24「予定や試みを結果として書かない」。W19-18）。
 #   この出力は顧客と本体の導入ヘルパーが読む。
-sed -e "s|%REPO%|$REPO_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%PYTHON%|$PYTHON_BIN|g" "$UNIT_SRC" > "$UNIT_TMP"
-sudo cp "$UNIT_TMP" "$UNIT_DST"
+# ★%REPO% は最終の置き場所（契約2）。実行した場所（作業場所かもしれない）は書かない。
+#   %PYTHON% は install.sh を実行した環境の python3（作業場所の外の実行系なので、移しても変わらない）。
+sed -e "s|%REPO%|$ADDON_DIR|g" -e "s|%USER%|$USER_NAME|g" -e "s|%PYTHON%|$PYTHON_BIN|g" "$UNIT_SRC" > "$UNIT_TMP"
+# mktemp は 600 で作るので、配置時に権限と所有者を明示する（cp だと新規配置のとき 600 のまま置かれる）。
+sudo install -m 0644 -o root -g root "$UNIT_TMP" "$UNIT_DST"
 rm -f "$UNIT_TMP"
 echo "==> systemd unit配置: $UNIT_DST"
 
@@ -146,7 +243,7 @@ echo "==> sudoers を生成して visudo -c で検証する: $SUDOERS_DST"
 cat > "$SUDOERS_TMP" <<SUDO
 # EchoBridge 赤外線アドオン: 本体WebUIがアドオンを起動/停止/再起動するための最小権限。
 # install.sh が visudo -c 検証を通してから配置する（手動 visudo 工程は不要）。
-$USER_NAME ALL=(ALL) NOPASSWD: $SYSTEMCTL enable --now $SERVICE_NAME.service, $SYSTEMCTL disable --now $SERVICE_NAME.service, $SYSTEMCTL restart $SERVICE_NAME.service
+$USER_NAME ALL=(root) NOPASSWD: $SYSTEMCTL enable --now $SERVICE_NAME.service, $SYSTEMCTL disable --now $SERVICE_NAME.service, $SYSTEMCTL restart $SERVICE_NAME.service
 SUDO
 if sudo visudo -c -f "$SUDOERS_TMP" >/dev/null; then
     # install=cp相当＋権限を原子的に設定（sudoers.dは0440/root:root必須）。冪等（毎回上書き）。
@@ -159,27 +256,34 @@ else
     exit 1
 fi
 
-# 5. 反映＋自動起動有効化＋起動
+# 5. 反映＋自動起動有効化（ここまでは常に行う）＋起動（DEFER_START=1 なら呼び出し側へ任せる）
 sudo systemctl daemon-reload
 sudo systemctl enable "$SERVICE_NAME"
 
-# 起動確認の基準時刻マーカーは restart より前に置く（これより新しい status.json だけを
-# 「今回の起動が書いたもの」と認める）。失敗時は exit 1＝呼び出し側の自動ロールバックが
-# 発火する側へ倒す（半導入状態の袋小路を構造的に消す）。
-STARTUP_MARKER="$(mktemp "${TMPDIR:-/tmp}/$SERVICE_NAME-startmark.XXXXXX")"
-sudo systemctl restart "$SERVICE_NAME"
-if ! wait_for_started "$STATUS_JSON" "$STARTUP_MARKER" "$STARTUP_TIMEOUT"; then
+if [ "$DEFER_START" = "1" ]; then
+    # 契約2: 起動は呼び出し側（本体の導入ヘルパー）が、最終の置き場所へ移してから行う。
+    echo "==> 起動はしない（ECHOBRIDGE_ADDON_DEFER_START=1）: unit は $ADDON_DIR を指している。移してから起動すること"
+    DONE_NOTE="インストールの準備まで完了（起動はしていない・呼び出し側が $ADDON_DIR へ移してから起動する）。"
+else
+    # 起動確認の基準時刻マーカーは restart より前に置く（これより新しい status.json だけを
+    # 「今回の起動が書いたもの」と認める）。失敗時は exit 1＝呼び出し側の自動ロールバックが
+    # 発火する側へ倒す（半導入状態の袋小路を構造的に消す）。
+    STARTUP_MARKER="$(mktemp "${TMPDIR:-/tmp}/$SERVICE_NAME-startmark.XXXXXX")"
+    sudo systemctl restart "$SERVICE_NAME"
+    if ! wait_for_started "$STATUS_JSON" "$STARTUP_MARKER" "$STARTUP_TIMEOUT"; then
+        rm -f "$STARTUP_MARKER"
+        exit 1
+    fi
     rm -f "$STARTUP_MARKER"
-    exit 1
+    DONE_NOTE="インストール完了。"
 fi
-rm -f "$STARTUP_MARKER"
 
 cat <<EOF
 
-==> インストール完了。
+==> $DONE_NOTE
     状態:     systemctl status $SERVICE_NAME
     ログ:     journalctl -u $SERVICE_NAME -f
-    異常ログ: data/error_addon.log（WARNING以上のみ・1MB超で .old へ回す）
+    異常ログ: $ADDON_DIR/data/error_addon.log（WARNING以上のみ・1MB超で .old へ回す）
     設定:     $CONFIG_DIR（アンインストールしても残る）
 
     起動/停止は本体の管理画面（アドオンのカード）から行えます。
