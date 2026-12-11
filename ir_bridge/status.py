@@ -9,6 +9,9 @@
   URLではなくポートなのは、リンクの組み立てを**ブラウザ側**（location.hostname）に任せる
   ためで、アドオンが自分のIP・ホスト名を知らずに済む。本体は稼働中のときだけリンクを出し、
   同じポートの /diagnostics にも問い合わせる（§6-3）。
+  起動時に :8100 を開けなくても、常駐ループが60秒ごとに立て直しを試みる（main.StatusLoop）。立った時点で書く。
+  upstream_ok / upstream_last_ok_at（任意・v0.4.0）は本体の API とつながっているか（upstream.py）。
+  **確かめがつくまで書かない**。upstream_last_ok_at は false の間だけ。
   ★status.json は外置き（~/addon-data/）に**置かない**（§6-1・§6-3。本体の走査対象は data/ のまま）。
 
 service は **systemdユニット名の茎** かつ **リポジトリのディレクトリ名（~/addons/<id>）** と
@@ -51,13 +54,14 @@ def read_version() -> str:
         return "unknown"
 
 
-def build_status(version: str, config_port: int | None = None) -> dict:
+def build_status(version: str, config_port: int | None = None, upstream: dict | None = None) -> dict:
     """status.json の中身（updated_at を除く）を組む。差分判定の対象でもある。
 
-    いまは必須3キーも config_port も起動後は不変＝差分が生じない。したがって実質
-    「起動につき1回書く」になるが、これは意図した挙動である（本体の書き込み抑制思想＝SD消耗回避）。
-    可変の情報（学習済みコード数・lirc デバイスの有無など）を足すと、この関数の
-    戻り値が変わる契機ができ、差分監視ループが意味を持ちはじめる。
+    必須3キーは起動後は不変。変わりうるのは次の2つで、**変わったときだけ**書き直す
+    （常駐ループが前回と比べる＝本体の書き込み抑制思想・SD消耗回避）:
+      - config_port: 起動時に :8100 を開けず、あとで立て直せたとき（main.StatusLoop）
+      - upstream_ok（と false の間の upstream_last_ok_at）: 本体の API とのつながりが切り替わったとき
+        （upstream.UpstreamState.status_fields。true の間は最終接続の時刻を載せない＝毎回は変わらない）
     """
     status = {
         "service": SERVICE,
@@ -68,6 +72,9 @@ def build_status(version: str, config_port: int | None = None) -> dict:
     #   ポートが塞がってUIが開けないのにリンクだけ出る、という状態を作らないため。
     if config_port:
         status["config_port"] = int(config_port)
+    # 確かめがつくまでは空（キーを書かない）。中身は upstream.UpstreamState.status_fields。
+    if upstream:
+        status.update(upstream)
     return status
 
 

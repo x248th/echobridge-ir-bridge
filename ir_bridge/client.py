@@ -26,6 +26,11 @@ ECHOBRIDGE_TOKEN に相当する口が無い）。その結果、本体への到
 401 は 404・502・接続不可と同じく CommandFirer が WARNING に出すだけでプロセスは落ちない
 ＝赤外線を押しても何も起きず、data/error_addon.log に行が溜まるだけの状態になる。
 get_scenes / get_lights（設定UIの一覧取得）も同じく ClientError になる。
+
+■ 本体の API とつながっているか（upstream.py・2026-12-11）
+`health()` が `GET /health` を短い時間切れで1回叩き、**200 が返ったかだけ**を返す（本文は読まない・§3）。
+発火の結果も同じ状態へ入れる: 成功＝つながった／応答が返らなかった（`ClientError.connected` が False）
+＝失敗。HTTP の失敗（404・502 …）はどちらにも数えない（理由は upstream.py 冒頭）。
 """
 import http.client
 import json
@@ -45,6 +50,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_BASE_URL = "http://127.0.0.1:8099"
 # 本体はECHONET操作を直列化するため応答が遅れうる。受信スレッドは別なので長めでよい。
 DEFAULT_TIMEOUT_SEC = 10.0
+# `GET /health` の時間切れ。件数を数えるだけの軽い EP（§3）で、止まっている間は接続がすぐ拒否される。
+# 常駐ループ（メインスレッド）から叩くので、詰まっても短く切る。
+HEALTH_TIMEOUT_SEC = 3.0
 
 
 class ClientError(Exception):
@@ -55,9 +63,12 @@ class ClientError(Exception):
     契約 §4 も「error の文字列内容は契約ではない。分岐にはステータスコードを使う」。
     """
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None, connected: bool = True):
         super().__init__(message)
         self.status = status
+        # 本体の API から応答が返らなかった（接続できない・時間切れ・壊れた応答）なら False。
+        # upstream_ok の材料（upstream.py）。HTTP の失敗・JSON の中身の誤りは「応答は返った」。
+        self.connected = connected
 
 
 class EchoBridgeClient:
@@ -78,7 +89,7 @@ class EchoBridgeClient:
             #   OSError の派生では**ない**。ValueError は ECHOBRIDGE_URL にスキームが無いとき
             #   urlopen が投げる。包まないとワーカースレッドの外へ抜けてスレッドが終わり、
             #   以後シーンも照明も二度と動かない（W19-1）。
-            raise ClientError(f"接続失敗 {url}: {e}") from e
+            raise ClientError(f"接続失敗 {url}: {e}", connected=False) from e
         try:
             payload = json.loads(body)
         except ValueError as e:
@@ -86,6 +97,19 @@ class EchoBridgeClient:
         if not isinstance(payload, dict) or not payload.get("ok"):
             raise ClientError(f"ok=false 応答 {url}: {payload!r}")
         return payload
+
+    def health(self, timeout: float = HEALTH_TIMEOUT_SEC) -> bool:
+        """`GET /health` に 200 が返ったか（本体の API のプロセスが応答したか）。例外は出さない。
+
+        ★本文（scenes・lights・auth）は読まない。頼ってよいのは「200 が返ること」だけ（§3）。
+        """
+        url = f"{self.base_url}/health"
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as res:
+                return res.status == 200
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+            # HTTPError（200 以外）も URLError の派生なのでここ。
+            return False
 
     def fire_scene(self, key: str) -> None:
         """シーンを発火する。失敗は ClientError。"""
@@ -129,8 +153,10 @@ class CommandFirer:
 
     QUEUE_MAX = 8
 
-    def __init__(self, client: EchoBridgeClient):
+    def __init__(self, client: EchoBridgeClient, upstream=None):
         self._client = client
+        # 発火の結果を upstream_ok の材料として入れる先（upstream.UpstreamState）。None なら入れない。
+        self._upstream = upstream
         self._q: queue.Queue = queue.Queue(maxsize=self.QUEUE_MAX)
         self._thread = threading.Thread(target=self._run, name="CommandFirer", daemon=True)
         self._stopped = threading.Event()
@@ -268,7 +294,12 @@ class CommandFirer:
             self._execute(target)
             # ★成功したときだけ出る行。受信側の「実行を要求」と対になる（§26-10）。
             logger.info("%sしました", target.summary)
+            if self._upstream is not None:
+                self._upstream.record(True, "発火")
         except ClientError as e:
+            # 応答が返らなかったときだけ「つながっていない」に数える（HTTP の失敗は数えない・upstream.py）。
+            if self._upstream is not None and not e.connected:
+                self._upstream.record(False, "発火")
             # 404・400・502・接続不可のいずれもここ。落とさない。
             hint = self._hint(target, e.status)
             if e.status is None:

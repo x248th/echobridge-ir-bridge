@@ -804,16 +804,22 @@ def make_server(app: UiApp, port: int = PORT) -> ThreadingHTTPServer:
     return _UiServer(("", port), handler)
 
 
-def start(app: UiApp, port: int = PORT) -> ThreadingHTTPServer | None:
+def start(app: UiApp, port: int = PORT, *, retry: bool = False) -> ThreadingHTTPServer | None:
     """UIサーバを別スレッドで立てる。立てられなければ WARNING を出して None（常駐は続ける）。
 
     ★ポートが塞がっていても受信は止めない。設定UIが開けないことより、赤外線を
     受け続けることのほうが顧客にとって重要である。
+    立たなかったときは、常駐ループが60秒ごとに立て直しを試みる（main.StatusLoop・v0.4.0）。
+    その立て直し（retry=True）の失敗は**永続ログへ出さない**（起動時の WARNING 1行で足りる。
+    塞がっている間ずっと1分に1行出すと、§6-2 の1MB枠を食う）。
     """
     try:
         server = make_server(app, port)
     except OSError as e:
-        logger.warning("設定UI(:%d)を開けませんでした（受信は継続）— %s", port, e)
+        if retry:
+            logger.debug("設定UI(:%d)の立て直しに失敗（60秒後にまた試す）— %s", port, e)
+        else:
+            logger.warning("設定UI(:%d)を開けませんでした（受信は継続・60秒ごとに立て直しを試みる）— %s", port, e)
         return None
     threading.Thread(target=server.serve_forever, name="WebUi", daemon=True).start()
     logger.info("設定UI: http://<この機体のIP>:%d/", port)

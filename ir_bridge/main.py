@@ -6,6 +6,7 @@ M3-b で「受信 → NECデコード → 解釈（learned / 導出）→ 実行
   2. 起動時に data/status.json を書く（本体WebUI契約・install.sh の起動確認もこれを見る）
   3. 受信スレッドを回す（/dev/lircN を直接読む。役割は features で判定）
   4. SIGTERM/SIGINT を受けるまで常駐し、status に差分が出たときだけ書き直す
+     （60秒ごとの1周の中身は StatusLoop: 設定UIの立て直し・本体の API の確かめ・status の書き直し）
 
 スレッド構成（M3で :8100 の設定UIを同居させる前提。receiver.py のdocstringも参照）:
     メインスレッド  status.json のループ＋シグナル処理
@@ -28,6 +29,7 @@ from .client import CommandFirer, EchoBridgeClient
 from .receiver import IrReceiver
 from .recent import RecentCodes
 from .status import STATUS_FILE, build_status, read_version, write_status
+from .upstream import UpstreamState
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +139,68 @@ def _check_ir_ctl() -> None:
         )
 
 
+class StatusLoop:
+    """常駐ループの1周（60秒ごと）のうち、status.json に関わる部分。自己テストが周を直接回せるように切り出した。
+
+    1周でやること（この順）:
+      1. 設定UIが立っていなければ立て直しを試みる（v0.4.0）。以前は起動時の1回だけで、:8100 を使えないと
+         プロセスが終わるまで config_port の無い status.json を書き続けた（本体の診断レポートには
+         「このアドオンは診断を持っていません」と出ていた）。
+      2. 本体の API を `GET /health` で1回確かめ、結果を UpstreamState へ入れる（upstream.py）。
+      3. status を組み直し、**前回と違うときだけ**書く（SD への書き込みを切り替わりだけにする）。
+    """
+
+    def __init__(self, version, app, client, upstream, ui, *, ui_port=webui.PORT, write=write_status):
+        self.version = version
+        self.app = app
+        self.client = client
+        self.upstream = upstream
+        self.ui = ui
+        self.ui_port = ui_port
+        self._write = write
+        self.last = None  # 最後に書けた中身（書けていなければ None）
+
+    def current(self) -> dict:
+        return build_status(
+            self.version,
+            config_port=webui.config_port(self.ui),
+            upstream=self.upstream.status_fields(),
+        )
+
+    def write_initial(self) -> None:
+        """初回は差分に関係なく必ず書く。install.sh の起動確認が「マーカーより新しい status.json」で
+        起動完了を判定するため、再起動のたびにmtimeが動く必要がある（内容が前回と同一でも）。"""
+        current = self.current()
+        try:
+            self._write(current)
+            self.last = current
+            logger.info("status.json書き出し: %s", STATUS_FILE)
+        except OSError as e:
+            # ここが失敗しても終了しない: exit→Restart=on-failure の再起動ループより、
+            # 常駐したまま次周で再試行するほうが復旧しやすい（原因は概ねdata/の権限＝人が直すもの）。
+            # 失敗はWARNING＝error_addon.log に残り、install.sh は起動確認タイムアウトで落ちる。
+            logger.warning("status.json初回書き出しに失敗（常駐は継続・次周で再試行）: %s", e)
+            self.last = None  # 未書き込み扱い
+
+    def tick(self) -> None:
+        if self.ui is None:
+            ui = webui.start(self.app, self.ui_port, retry=True)
+            if ui is not None:
+                self.ui = ui
+                # /diagnostics に出すポートも実際に bind できた値に揃える（W19-13）。
+                self.app.set_ui_port(webui.config_port(ui))
+                logger.info("設定UIを立て直した（:%d）", webui.config_port(ui))
+        self.upstream.record(self.client.health(), "/health")
+        current = self.current()
+        if current == self.last:
+            return
+        try:
+            self._write(current)
+            self.last = current  # 書けた時だけ更新＝失敗は次周で再試行される
+        except OSError as e:
+            logger.warning("status.json書き出しに失敗（継続）: %s", e)
+
+
 def main() -> None:
     err_handler = _setup_logging()
 
@@ -182,7 +246,8 @@ def main() -> None:
     counters = stats.Counters()  # 起動からの累計（診断レポートの計器・RAMのみ）
     client = EchoBridgeClient()
     logger.info("本体API: %s", client.base_url)
-    firer = CommandFirer(client)
+    upstream = UpstreamState()  # 本体の API とつながっているか（status.json の upstream_ok）
+    firer = CommandFirer(client, upstream)
     firer.start()
     receiver = IrReceiver(store, recent, firer, rx_spec=rx_spec, counters=counters)
     receiver.start(stop)
@@ -195,19 +260,10 @@ def main() -> None:
     # /diagnostics に出すポートを**実際に bind できた値**に揃える（W19-13。定数を出していた）。
     app.set_ui_port(webui.config_port(ui))
 
-    # 初回は差分に関係なく必ず書く。install.sh の起動確認が「マーカーより新しい status.json」で
-    # 起動完了を判定するため、再起動のたびにmtimeが動く必要がある（内容が前回と同一でも）。
-    # config_port は UI が立っているときだけ書かれる（webui.config_port）。
-    last = build_status(version, config_port=webui.config_port(ui))
-    try:
-        write_status(last)
-        logger.info("status.json書き出し: %s", STATUS_FILE)
-    except OSError as e:
-        # ここが失敗しても終了しない: exit→Restart=on-failure の再起動ループより、
-        # 常駐したまま次周で再試行するほうが復旧しやすい（原因は概ねdata/の権限＝人が直すもの）。
-        # 失敗はWARNING＝error_addon.log に残り、install.sh は起動確認タイムアウトで落ちる。
-        logger.warning("status.json初回書き出しに失敗（常駐は継続・次周で再試行）: %s", e)
-        last = None  # 未書き込み扱い
+    # 初回は必ず書く（StatusLoop.write_initial）。config_port は UI が立っているときだけ書かれ
+    # （webui.config_port）、upstream_ok は確かめがつくまで書かれない（upstream.py）。
+    loop = StatusLoop(version, app, client, upstream, ui)
+    loop.write_initial()
 
     # 常駐ループ。stop.wait はシグナルで即座に抜ける（sleepと違い待ち時間を取りこぼさない）。
     while not stop.wait(_STATUS_INTERVAL):
@@ -216,18 +272,11 @@ def main() -> None:
         #   機体で上限が事実上無くなる。サイズを見るだけ＝SDへの書き込みは増えない。
         err_handler.check_size()
 
-        _watchdog(receiver, firer, stop, ui)
+        _watchdog(receiver, firer, stop, loop.ui)
 
-        current = build_status(version, config_port=webui.config_port(ui))
-        if current == last:
-            continue
-        try:
-            write_status(current)
-            last = current  # 書けた時だけ更新＝失敗は次周で再試行される
-        except OSError as e:
-            logger.warning("status.json書き出しに失敗（継続）: %s", e)
+        loop.tick()
 
-    _shutdown(receiver, firer, ui)
+    _shutdown(receiver, firer, loop.ui)
     logger.info("停止完了")
 
 

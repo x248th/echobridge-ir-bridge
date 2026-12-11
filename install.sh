@@ -3,7 +3,7 @@
 # EchoBridge IR Bridge インストーラ（冪等・再実行安全）。
 # data/準備・systemd unitを実パスに置換して配置・sudoers配置・enable/startまで行う。
 # 構成はMatter版 install.sh の踏襲（npm ci の工程は不要＝標準ライブラリのみで動くため落とした）。
-set -euo pipefail
+set -Eeuo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ■ 契約2（2026-12-09・2行目の宣言と対。本体の新しい導入ヘルパーはこの行が無い install.sh を拒む。
@@ -62,6 +62,11 @@ SUDOERS_DST="/etc/sudoers.d/echobridge-addon-$ADDON_ID"
 SUDOERS_TMP="$(mktemp "${TMPDIR:-/tmp}/echobridge-addon-$ADDON_ID.XXXXXX")"
 # どの経路で抜けても一時ファイルを残さない（上の2つは中断時にも消える）。
 trap 'rm -f "$UNIT_TMP" "$SUDOERS_TMP"' EXIT
+# 想定していない失敗（set -e で止まるもの）でも、理由を**最後の1行**に出す（v0.4.0）。
+# 新しい導入ヘルパーは、失敗のとき出力の末尾8行（うち最後の3行はヘルパー自身）だけを error.log に入れる
+# ＝install.sh の行は**最後の5行まで**しか残らない（API_CONTRACT.md §6-4「install.sh の出力の行き先」）。
+# -E（上の set）で関数の中の失敗でも出る。出すのは行番号とコマンドの字面だけ（秘密は載らない）。
+trap 'echo "!! install.sh の ${LINENO} 行目で失敗して止まった: ${BASH_COMMAND}" >&2' ERR
 SYSTEMCTL="$(command -v systemctl)"
 PYTHON_BIN="$(command -v python3 || true)"
 STATUS_JSON="$ADDON_DIR/data/status.json"
@@ -79,8 +84,10 @@ STARTUP_TIMEOUT="${IR_BRIDGE_STARTUP_TIMEOUT:-90}"
 #   (1) 親・子がリンクなら何もせずに止め、(2) 作るのは本体ユーザーの権限で行う（as_user。辿っても
 #   本体ユーザーが元々変えられる物しか変わらない）。(3) root でしかできないのは「所有者が本体ユーザーで
 #   ない子を本体ユーザーへ直す」だけで、それは fix_child_owner がリンクを辿らない形で行う。
-# 0.3.1 からの据え置き（matter と違う所）: 既に在る子の mode と group は変えない
-#   （0.3.1 は所有者だけを chown していた。group をそろえるのは R-8 の ir 側で、この便ではやらない）。
+# 子は最後に必ず「本体ユーザー:本体ユーザーのグループ 700」にそろえる（v0.4.0・R-8 の ir 側・matter と揃える）。
+#   中のファイルはアドオンがすべて 600 で書く（status.write_bytes_atomic）。古い版が root で作った子は
+#   group が root・755 のまま残っていた（⑦機の実物）。そろえるのは本体ユーザーとして（持ち主は自分の属する
+#   グループへ変えられる）。親 ~/addon-data は §6-1 の「在れば触らない」のまま。
 as_user() {
     local user="$1"
     shift
@@ -104,7 +111,7 @@ fix_child_owner() {
             echo "!! $home_phys/addon-data/$ADDON_ID が途中でリンク等に差し替えられた。所有者は直さずに止める。" >&2
             exit 1
         fi
-        chown -h "$user" -- "$ADDON_ID"
+        chown -h "$user:$user" -- "$ADDON_ID"
     )
 }
 
@@ -112,7 +119,7 @@ prepare_addon_data() {
     local user="$1" home="$2"
     local root="$home/addon-data"
     local dir="$root/$ADDON_ID"
-    local p owner
+    local p owner group mode
     for p in "$root" "$dir"; do
         if [ -L "$p" ]; then
             echo "!! シンボリックリンクになっているので、何も変えずに止める: $p" >&2
@@ -125,14 +132,26 @@ prepare_addon_data() {
         echo "==> 作成: $root（所有者 $user）"
     fi
     if [ ! -d "$dir" ]; then
-        as_user "$user" mkdir "$dir"
+        as_user "$user" mkdir -m 700 "$dir"
         echo "==> 作成: $dir"
     else
+        # ★中身には触れない（学習コード）。変えるのは子そのものの所有者・group・mode だけ。
         owner="$(stat -c %U "$dir" 2>/dev/null || echo "")"
         if [ "$owner" != "$user" ]; then
             fix_child_owner "$user" "$home"
             # set -e なので、ここまで来れば chown は成功している（§24: 起きた事だけを書く）。
             echo "==> 所有者を ${owner:-不明} から $user に直した: $dir（中身は変えていない）"
+        else
+            group="$(stat -c %G "$dir" 2>/dev/null || echo "")"
+            if [ "$group" != "$user" ]; then
+                as_user "$user" chown "$user:$user" "$dir"
+                echo "==> group を ${group:-不明} から $user にそろえた: $dir（中身は変えていない）"
+            fi
+        fi
+        mode="$(stat -c %a "$dir" 2>/dev/null || echo "")"
+        if [ "$mode" != "700" ]; then
+            as_user "$user" chmod 700 "$dir"
+            echo "==> パーミッションをそろえた: $dir（${mode:-不明} → 700・中身は変えていない）"
         fi
     fi
     echo "==> 設定の置き場所: $dir（アンインストールしても残る）"
@@ -157,12 +176,11 @@ wait_for_started() {
         sleep 1
         waited=$((waited + 1))
     done
-    echo "!! 起動確認に失敗: ${timeout}秒以内に status.json が書き直されなかった。" >&2
+    # ★理由の行を最後に置く（v0.4.0）。導入ヘルパーは末尾の数行しか残さない（§6-4）ので、
+    #   開発者向けの案内を後ろに置くと理由が押し出される。
+    echo "!! ログを確認すること: journalctl -u $SERVICE_NAME -n 50 --no-pager ／ systemctl status $SERVICE_NAME ／ $ADDON_DIR/data/error_addon.log" >&2
     echo "!! アドオンが起動できていない（または起動直後にクラッシュした）可能性が高い。" >&2
-    echo "!! ログを確認すること:" >&2
-    echo "!!     journalctl -u $SERVICE_NAME -n 50 --no-pager" >&2
-    echo "!!     systemctl status $SERVICE_NAME" >&2
-    echo "!!     $ADDON_DIR/data/error_addon.log" >&2
+    echo "!! 起動確認に失敗: ${timeout}秒以内に status.json が書き直されなかった。" >&2
     return 1
 }
 

@@ -199,12 +199,17 @@ def _report(path, read: _Read, lost: list, fallback: str) -> None:
 
 
 def _ensure_dir() -> None:
-    """置き場所が無ければ作る（install.sh が作るのが正・§6-1。消されていても起動できるように）。"""
+    """置き場所が無ければ作る（install.sh が作るのが正・§6-1。消されていても起動できるように）。
+
+    ★子（~/addon-data/ir-bridge）は 700 で作る（v0.4.0・install.sh と揃える）。中のファイルは
+    すべて 600（status.write_bytes_atomic）。親（~/addon-data）は無いときだけ既定の権限で作られる
+    （Path.mkdir の parents は mode を使わない＝他のアドオンと共有する親を締めない）。
+    """
     for d in dict.fromkeys((SETTINGS_FILE.parent, LEARNED_FILE.parent)):
         if d.is_dir():
             continue
         try:
-            d.mkdir(parents=True, exist_ok=True)
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
             logger.info("設定の置き場所が無いので作成: %s", d)
         except OSError as e:
             logger.warning("設定の置き場所を作れない（既定値で継続・変更は保存できない）: %s — %s", d, e)
