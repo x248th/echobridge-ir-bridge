@@ -5,14 +5,20 @@
   `{key}` は URLエンコード可。存在しない key は 404。機器側エラーは 502。
 - `GET /api/light/{instance}/brightness/{value}`。`value` は 0-100 で、**0 は消灯**。
   範囲外は 400・存在しない instance は 404・機器エラーは 502。
+- `GET /api/light/{instance}/on`・`/off`。ON/OFF だけを送る（ON/OFF 型の照明に使う・下）。
 - **同一機体（localhost）からの接続は認証の検査自体を行わない**＝トークン不要。
 - ECHONET を伴う操作はプロセス内で直列化されるため、応答が遅れることがある。
 
-■ 照明は brightness だけを使う（/on・/off を使わない）
-0-100 を**一律** `brightness/{value}` へ流す。経路を2本にすると「BB=0x00 のときだけ
-別扱い」が復活し、導出方式（codes.py）の利点——宛先も輝度も1つの規則で表せること——が
-消える。`/on` が前回輝度を復元する挙動は実機で再現するが**契約に無い**ので依存しない
-（M3-b の調査で実測。契約 §0「本書に書かれていない挙動に依存してはならない」）。
+■ 照明の送り方は、送る直前に型を聞いて決める（set_light・2026-12-14）
+- 調光型（`dimmable: true`）: 0-100 を一律 `brightness/{value}` へ流す。`/on` は使わない——
+  消灯前の輝度で点くので（契約 §3）、「100%」のボタンが 100% にならない。
+- ON/OFF 型（`dimmable: false`）: 0 は `/off`、1-100 は `/on`。`brightness` は機器が断る
+  （⑦機の実測: 0・30・100 とも 502）。
+**コードの割り当ては型によらず同じ**（codes.py。宛先も輝度も1つの規則で表す）。分けるのは送り方だけ。
+型は押されるたびに `GET /api/lights` で聞き、**覚えない**（CLAUDE.md §17）。聞けない・一覧に無い・
+形がおかしいときは `brightness` を送る＝調光型は聞けなくても動き、無い照明は本体が 404 を返す。
+※`/api/lights` が機器への問い合わせや直列化（契約 §2）に巻き込まれないことは**契約に書かれていない**。
+  ⑦機の実測では、`/api/states`（2秒あまり）の最中に聞いても9回とも 0.003 秒未満だった。
 
 本体URLは環境変数 `ECHOBRIDGE_URL`（既定 `http://127.0.0.1:8099`）。ハードコード禁止
 （CLAUDE.md §4）。別機体構成では unit の EnvironmentFile=data/env で上書きする。
@@ -53,6 +59,8 @@ DEFAULT_TIMEOUT_SEC = 10.0
 # `GET /health` の時間切れ。件数を数えるだけの軽い EP（§3）で、止まっている間は接続がすぐ拒否される。
 # 常駐ループ（メインスレッド）から叩くので、詰まっても短く切る。
 HEALTH_TIMEOUT_SEC = 3.0
+# 照明の型を聞く `GET /api/lights` の時間切れ（set_light）。超えたら聞くのをやめて送る。
+LIGHTS_TIMEOUT_SEC = 3.0
 
 
 class ClientError(Exception):
@@ -69,6 +77,8 @@ class ClientError(Exception):
         # 本体の API から応答が返らなかった（接続できない・時間切れ・壊れた応答）なら False。
         # upstream_ok の材料（upstream.py）。HTTP の失敗・JSON の中身の誤りは「応答は返った」。
         self.connected = connected
+        # ON/OFF 型の照明へ送って失敗したときの、送ろうとした動作（"ON"／"OFF"）。ログ用。
+        self.action: str | None = None
 
 
 class EchoBridgeClient:
@@ -76,10 +86,10 @@ class EchoBridgeClient:
         self.base_url = (base_url or os.environ.get("ECHOBRIDGE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout
 
-    def _get(self, path: str) -> dict:
+    def _get(self, path: str, timeout: float | None = None) -> dict:
         url = f"{self.base_url}{path}"
         try:
-            with urllib.request.urlopen(url, timeout=self.timeout) as res:
+            with urllib.request.urlopen(url, timeout=self.timeout if timeout is None else timeout) as res:
                 body = res.read()
         except urllib.error.HTTPError as e:
             # 契約: 400/401/404/502/500。error文字列の中身は契約ではないので分岐に使わない。
@@ -115,17 +125,45 @@ class EchoBridgeClient:
         """シーンを発火する。失敗は ClientError。"""
         self._get(f"/api/scene/{urllib.parse.quote(key, safe='')}")
 
+    def set_light(self, instance: int, value: int) -> str | None:
+        """照明を value%（0 は消灯）にする。型に合わせて送り方を変える（モジュール冒頭）。失敗は ClientError。
+
+        戻り値は、ON/OFF 型へ送ったときの動作（"ON"／"OFF"）。`brightness` を送ったときは None。
+        """
+        if not self._is_on_off(instance):
+            self.set_brightness(instance, value)
+            return None
+        action = "OFF" if value == 0 else "ON"
+        try:
+            self._get(f"/api/light/{int(instance)}/{action.lower()}")
+        except ClientError as e:
+            e.action = action
+            raise
+        return action
+
+    def _is_on_off(self, instance: int) -> bool:
+        """ON/OFF 型（`dimmable: false`）だと**確かめられた**ときだけ True。覚えない・例外を出さない。"""
+        try:
+            lights = self.get_lights(timeout=LIGHTS_TIMEOUT_SEC)
+        except ClientError as e:
+            logger.info("照明%d の型を確かめられないので、明るさの指定で送る — %s", instance, e)
+            return False
+        for light in lights if isinstance(lights, list) else []:
+            if isinstance(light, dict) and light.get("instance") == instance:
+                return light.get("dimmable") is False
+        return False
+
     def set_brightness(self, instance: int, value: int) -> None:
-        """照明の輝度を設定する（0 は消灯）。失敗は ClientError。"""
+        """輝度をそのまま送る（調光型の送り方）。失敗は ClientError。呼ぶのは set_light。"""
         self._get(f"/api/light/{int(instance)}/brightness/{int(value)}")
 
     def get_scenes(self) -> list[dict]:
         """シーン一覧（発火しない）。学習UIの一覧作成用。"""
         return self._get("/api/scenes").get("scenes", [])
 
-    def get_lights(self) -> list[dict]:
-        """照明一覧（操作しない）。学習UIの一覧作成用。"""
-        return self._get("/api/lights").get("lights", [])
+    def get_lights(self, timeout: float | None = None) -> list[dict]:
+        """照明一覧（操作しない）。学習UIの一覧作成と、送る直前の型の確かめ（set_light）用。"""
+        return self._get("/api/lights", timeout=timeout).get("lights", [])
 
 
 class CommandFirer:
@@ -243,14 +281,19 @@ class CommandFirer:
             )
 
     # --- 内部 -----------------------------------------------------------------
-    def _execute(self, target) -> None:
+    def _execute(self, target) -> str | None:
+        """実行する。戻り値は ON/OFF 型の照明へ送った動作（"ON"／"OFF"）。それ以外は None。"""
         if isinstance(target, SceneTarget):
             self._client.fire_scene(target.key)
-        elif isinstance(target, LightTarget):
-            # 0-100 を一律 brightness へ流す（/on・/off は使わない。本モジュール冒頭）。
-            self._client.set_brightness(target.instance, target.brightness)
-        else:  # pragma: no cover - 型を増やしたのに分岐を足し忘れた場合
-            raise ClientError(f"未知の宛先型: {target!r}")
+            return None
+        if isinstance(target, LightTarget):
+            return self._client.set_light(target.instance, target.brightness)
+        raise ClientError(f"未知の宛先型: {target!r}")  # pragma: no cover - 型を増やしたのに分岐を足し忘れた場合
+
+    @staticmethod
+    def _sent_summary(target, action: str | None) -> str:
+        """ログの主文。ON/OFF 型へ送ったときは、受けた値（30% 等）ではなく**送った動作**を書く。"""
+        return target.summary if action is None else f"照明{target.instance} を {action} に"
 
     @staticmethod
     def _hint(target, status: int | None) -> str:
@@ -291,9 +334,9 @@ class CommandFirer:
             return True
         target, code = item
         try:
-            self._execute(target)
+            action = self._execute(target)
             # ★成功したときだけ出る行。受信側の「実行を要求」と対になる（§26-10）。
-            logger.info("%sしました", target.summary)
+            logger.info("%sしました", self._sent_summary(target, action))
             if self._upstream is not None:
                 self._upstream.record(True, "発火")
         except ClientError as e:
@@ -302,13 +345,14 @@ class CommandFirer:
                 self._upstream.record(False, "発火")
             # 404・400・502・接続不可のいずれもここ。落とさない。
             hint = self._hint(target, e.status)
+            summary = self._sent_summary(target, e.action)
             if e.status is None:
                 key, label = ("exec", hint), f"実行（{hint}）"
             else:
-                key, label = ("exec", hint, target.summary), f"{target.summary}（{hint}）"
+                key, label = ("exec", hint, summary), f"{summary}（{hint}）"
             suppressed = self._limiter.take(key, label)
             if suppressed is None:
-                logger.info("%sできませんでした（%s・間引き中）— %s", target.summary, hint, e)
+                logger.info("%sできませんでした（%s・間引き中）— %s", summary, hint, e)
             else:
-                logger.warning("%sできませんでした（%s）— %s%s", target.summary, hint, e, suffix(suppressed))
+                logger.warning("%sできませんでした（%s）— %s%s", summary, hint, e, suffix(suppressed))
         return False

@@ -20,6 +20,14 @@ RecentCodes で、どちらもロック付き。**5秒ごとのRXデバイス監
     （スクリプトで定期取得すれば生活パターンを継続的に集められる）。判断は変えていない——
     ここに到達できる相手は同一LAN内で、その相手は :8099 で照明を操作できるので、
     集約の度合いが上がっても**守れる範囲は増えない**。**認証を再検討するならここが判断材料になる。**
+  - ★**本体でトークン認証を ON にしても、:8100 は認証なしのまま**（2026-12-13・人間の決定「案A」）。
+    上の「:8099 と同程度」「その相手は :8099 で照明を操作できる」が成り立つのは、**トークンが OFF の
+    ときだけ**である。ON なら :8099 は LAN の他端末に `?key=` を求める（API_CONTRACT.md §1）が、
+    :8100 は求めない——設定の変更・赤外線の送信・受信ログに加え、localhost 免除で本体から取った
+    シーン名・照明名（`/api/codes`）も、鍵の無い端末から読める。
+    **それを承知で案A（認証を付けない・プロキシもしない）を選んだ**: 同じパスワードを2回入れさせない・
+    本体に転送処理を持たせない。プロキシは後から足せるが、逆は難しい。
+    公開 README にも「トークン認証を ON にしても、この設定画面にはパスワードはかかりません」と書いてある。
 
 ■ ★入口の検査は足したが、認証は足していない（W19-4・W19-7・W19-8）
 上の判断（認証を付けない）は変えていない。塞いだのは、**§21 が引き受けたリスクの外**にある3つ:
@@ -119,11 +127,11 @@ def row_label(brightness: int, dimmable: bool) -> str:
     - `100%` は**調光対応ならそのまま「100%」**。★「ON」と書かない——`/on`（前回の明るさで
       点灯）は使わない方針なので、この行は本当に全開である。「ON」と書くと顧客は前回値の
       復元を期待し、実際は全開になる（調光している顧客ほど気づく）。
-    - 調光非対応は 0/100 しか意味を持たないので「OFF」「ON」。
+    - 調光非対応は点灯か消灯しか無いので「OFF」「ON」（1〜100 は送るときも `/on`。client.set_light）。
     """
     if brightness == 0:
         return "OFF"
-    if brightness == codes.MAX_BRIGHTNESS and not dimmable:
+    if not dimmable:
         return "ON"
     return f"{brightness}%"
 
@@ -1020,7 +1028,7 @@ td.when{color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 
 <div class="card">
   <h2>受信ログ</h2>
-  <p class="hint">本機が受け取った赤外線です（新しい順・最大50件）。</p>
+  <p class="hint">本機が受け取った赤外線です（新しい順・最大50件）。照明やシーンが実際に動いたかどうかは、ここには出ません。</p>
   <div id="recent" class="scrollbox"><p class="empty">読み込み中…</p></div>
 </div>
 
@@ -1155,7 +1163,7 @@ function brightnessLabel(instance, brightness) {
   if (brightness === 0) return "OFF";
   const list = (CODES && CODES.ok && CODES.lights) || [];
   const hit = list.find(l => l.instance === instance);
-  if (brightness === 100 && hit && !hit.dimmable) return "ON";
+  if (hit && !hit.dimmable) return "ON";   // ON/OFF 型は 1〜100 のどれでも点灯を送る（client.set_light）
   return brightness + "%";
 }
 
